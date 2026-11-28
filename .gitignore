@@ -1,0 +1,10 @@
+node_modules/
+frontend/dist/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.bak.*
+.env
+.env.local
+__pycache__/
+*.pyc
