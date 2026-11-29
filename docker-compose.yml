@@ -7,8 +7,10 @@ services:
     privileged: true
     environment:
       - AUDIT_TOKEN=${AUDIT_TOKEN:-change-me-before-use}
+      - WIFI_AUDIT_DATA_DIR=/app/data
     volumes:
       - ./docs:/app/docs:ro
+      - ./data:/app/data
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/health')"]
       interval: 15s
