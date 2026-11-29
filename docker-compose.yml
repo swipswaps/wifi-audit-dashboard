@@ -12,7 +12,7 @@ services:
       - ./docs:/app/docs:ro
       - ./data:/app/data
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/health')"]
+      test: ["CMD", "python", "-c", "import urllib.request; r=urllib.request.urlopen('http://127.0.0.1:8787/health').read(); assert b'available_tools' in r"]
       interval: 15s
       timeout: 5s
       retries: 5

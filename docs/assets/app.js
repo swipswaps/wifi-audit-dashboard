@@ -28,7 +28,8 @@ function setPill(el, text, cls) {
 function renderToolSelectors(available) {
   const box = $("tool-choices");
   if (!box) return;
-  const availSet = new Set(available || ["sysfs-net", "iw"]);
+  const availArr = available || [];
+  const availSet = new Set(availArr);
   const existing = Array.from(box.querySelectorAll("input[type=checkbox]:checked")).map((c) => c.value);
   const defaults = existing.length ? existing : ["sysfs-net", "iw", "tcpdump"];
   box.innerHTML = "";
@@ -38,7 +39,7 @@ function renderToolSelectors(available) {
     cb.type = "checkbox";
     cb.value = tool;
     cb.checked = defaults.includes(tool);
-    const tag = availSet.has(tool) ? "ready" : "fallback";
+    const tag = (availArr.length === 0) ? "unknown" : (availSet.has(tool) ? "ready" : "fallback");
     lbl.appendChild(cb);
     lbl.appendChild(document.createTextNode(" " + tool + " (" + tag + ")"));
     box.appendChild(lbl);
@@ -82,11 +83,12 @@ function renderDevices(devices) {
   }
 }
 
-function loadScriptOnce(src) {
+function loadScriptOnce(src, ms = 1200) {
   return new Promise((resolve, reject) => {
     const existing = document.querySelector('script[src="' + src + '"]');
     if (existing) {
       if (existing.dataset.loaded === "1") return resolve();
+      if (existing.dataset.failed === "1") return reject(new Error("script failed"));
       existing.addEventListener("load", () => resolve(), { once: true });
       existing.addEventListener("error", reject, { once: true });
       return;
@@ -95,8 +97,21 @@ function loadScriptOnce(src) {
     s.src = src;
     s.async = true;
     s.dataset.loaded = "0";
-    s.addEventListener("load", () => { s.dataset.loaded = "1"; resolve(); }, { once: true });
-    s.addEventListener("error", reject, { once: true });
+    s.dataset.failed = "0";
+    const timer = setTimeout(() => {
+      s.dataset.failed = "1";
+      reject(new Error("script timeout"));
+    }, ms);
+    s.addEventListener("load", () => {
+      clearTimeout(timer);
+      s.dataset.loaded = "1";
+      resolve();
+    }, { once: true });
+    s.addEventListener("error", (err) => {
+      clearTimeout(timer);
+      s.dataset.failed = "1";
+      reject(err);
+    }, { once: true });
     document.head.appendChild(s);
   });
 }
@@ -106,18 +121,65 @@ function computeDeltas(samples) {
   for (let i = 0; i < samples.length; i++) {
     const cur = samples[i];
     const prev = i > 0 ? samples[i - 1] : null;
+    const dt = prev && cur.ts && prev.ts ? Math.max(0.2, Number(cur.ts) - Number(prev.ts)) : 1;
     const dRx = prev ? Math.max(0, (cur.rx_bytes || 0) - (prev.rx_bytes || 0)) : 0;
     const dTx = prev ? Math.max(0, (cur.tx_bytes || 0) - (prev.tx_bytes || 0)) : 0;
-    out.push({ idx: i + 1, iface: cur.iface, rx: dRx, tx: dTx });
+    const dRxPkt = prev ? Math.max(0, (cur.rx_packets || 0) - (prev.rx_packets || 0)) : 0;
+    const dTxPkt = prev ? Math.max(0, (cur.tx_packets || 0) - (prev.tx_packets || 0)) : 0;
+    out.push({
+      idx: i + 1,
+      iface: cur.iface,
+      dt,
+      rx: dRx,
+      tx: dTx,
+      rxBps: Math.round(dRx / dt),
+      txBps: Math.round(dTx / dt),
+      rxPkt: dRxPkt,
+      txPkt: dTxPkt,
+    });
   }
   return out;
+}
+
+function drawCanvasFallback(mount, last, pts, modeLabel = "3D Stream") {
+  mount.innerHTML = "";
+  const w = Math.max(320, mount.clientWidth || 420);
+  const h = 185;
+  const cvs = document.createElement("canvas");
+  cvs.width = w;
+  cvs.height = h;
+  mount.appendChild(cvs);
+  const ctx = cvs.getContext("2d");
+  if (!ctx) return;
+
+  const maxV = Math.max(1024, last.rx, last.tx);
+  const rxH = Math.max(10, Math.round((last.rx / maxV) * 92));
+  const txH = Math.max(10, Math.round((last.tx / maxV) * 92));
+
+  ctx.fillStyle = "#8aa0b6";
+  ctx.font = "11px system-ui, sans-serif";
+  ctx.fillText(
+    modeLabel + " · ΔRX=" + last.rx + "B (" + last.rxBps + "B/s) · ΔTX=" + last.tx + "B (" + last.txBps + "B/s) · n=" + pts.length,
+    8,
+    16
+  );
+
+  ctx.fillStyle = "#38bdf8";
+  ctx.fillRect(w * 0.28 - 24, h - 28 - rxH, 48, rxH);
+  ctx.fillStyle = "#f97316";
+  ctx.fillRect(w * 0.68 - 24, h - 28 - txH, 48, txH);
+
+  ctx.fillStyle = "#e6edf7";
+  ctx.fillText("IN (RX) +" + last.rx + "B", w * 0.28 - 36, h - 10);
+  ctx.fillText("OUT (TX) +" + last.tx + "B", w * 0.68 - 38, h - 10);
 }
 
 async function renderD3Flow(samples) {
   const mount = $("d3-viz");
   if (!mount) return;
   const pts = computeDeltas(samples);
-  const last = pts[pts.length - 1] || { rx: 0, tx: 0 };
+  const last = pts[pts.length - 1] || { rx: 0, tx: 0, rxBps: 0, txBps: 0 };
+  drawCanvasFallback(mount, last, pts, "Incoming/Outgoing Delta");
   try {
     await loadScriptOnce("https://cdn.jsdelivr.net/npm/d3@7/dist/d3.min.js");
     if (!window.d3) throw new Error("d3 missing");
@@ -126,25 +188,31 @@ async function renderD3Flow(samples) {
     const h = 190;
     const svg = window.d3.select(mount).append("svg").attr("width", w).attr("height", h);
     const maxVal = Math.max(1024, window.d3.max(pts, (p) => Math.max(p.rx, p.tx)) || 1024);
-    const x = window.d3.scaleLinear().domain([0, Math.max(1, pts.length - 1)]).range([36, w - 14]);
-    const y = window.d3.scaleLinear().domain([0, maxVal]).range([h - 24, 14]);
+    const x = window.d3.scaleLinear().domain([0, Math.max(1, pts.length - 1)]).range([38, w - 14]);
+    const y = window.d3.scaleLinear().domain([0, maxVal]).range([h - 26, 24]);
 
     const rxLine = window.d3.line().x((_d, i) => x(i)).y((d) => y(d.rx));
     const txLine = window.d3.line().x((_d, i) => x(i)).y((d) => y(d.tx));
 
     svg.append("path").datum(pts).attr("fill", "none").attr("stroke", "#38bdf8").attr("stroke-width", 2).attr("d", rxLine);
     svg.append("path").datum(pts).attr("fill", "none").attr("stroke", "#f97316").attr("stroke-width", 2).attr("d", txLine);
-    svg.append("text").attr("x", 8).attr("y", 16).attr("fill", "#8aa0b6").attr("font-size", 11).text("ΔRX=" + last.rx + "B ΔTX=" + last.tx + "B");
-  } catch (_) {
-    mount.innerHTML = "<div class='mut'>D3 fallback summary · ΔRX=" + last.rx + "B · ΔTX=" + last.tx + "B (samples=" + pts.length + ")</div>";
-  }
+    svg.append("text")
+      .attr("x", 8)
+      .attr("y", 15)
+      .attr("fill", "#8aa0b6")
+      .attr("font-size", 11)
+      .text("ΔRX=" + last.rx + "B (" + last.rxBps + "B/s) · ΔTX=" + last.tx + "B (" + last.txBps + "B/s)");
+  } catch (_) {}
 }
 
 async function renderThreeStream(samples) {
   const mount = $("three-viz");
   if (!mount) return;
   const pts = computeDeltas(samples);
-  const last = pts[pts.length - 1] || { rx: 0, tx: 0 };
+  const last = pts[pts.length - 1] || { rx: 0, tx: 0, rxBps: 0, txBps: 0 };
+  if (!threeCtx) {
+    drawCanvasFallback(mount, last, pts, "3D Stream (canvas)");
+  }
   try {
     await loadScriptOnce("https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.min.js");
     if (!window.THREE) throw new Error("three missing");
@@ -181,9 +249,7 @@ async function renderThreeStream(samples) {
     threeCtx.txScale = Math.min(3.5, Math.max(0.25, Math.log10(last.tx + 10)));
     threeCtx.rxBar.scale.y = threeCtx.rxScale;
     threeCtx.txBar.scale.y = threeCtx.txScale;
-  } catch (_) {
-    mount.innerHTML = "<div class='mut'>Three.js fallback stream · Incoming(RX)=" + last.rx + "B · Outgoing(TX)=" + last.tx + "B</div>";
-  }
+  } catch (_) {}
 }
 
 async function detectDockerBackend() {
@@ -204,11 +270,14 @@ async function loadHistory() {
     const q = selectedIface ? ("?iface=" + encodeURIComponent(selectedIface) + "&limit=40") : "?limit=40";
     const hist = await getJSON(activeApiBase + "/api/history" + q);
     latestSamples = hist.samples || [];
+    const deltas = computeDeltas(latestSamples);
+    const latestDelta = deltas[deltas.length - 1] || null;
     renderD3Flow(latestSamples);
     renderThreeStream(latestSamples);
     if ($("history-out")) {
       $("history-out").textContent = JSON.stringify({
         sample_count: latestSamples.length,
+        latest_delta: latestDelta,
         latest_sample: latestSamples[latestSamples.length - 1] || null,
         recent_audits: (hist.audits || []).slice(0, 3),
       }, null, 2);
@@ -237,6 +306,7 @@ async function loadStatus() {
       renderDevices(s.devices || []);
       renderToolSelectors(s.available_tools || h.available_tools || []);
       $("audit-btn").disabled = false;
+      const se = $("static-explain"); if (se) se.style.display = "none";
       await loadHistory();
       return;
     } catch (_) {}
@@ -248,9 +318,11 @@ async function loadStatus() {
   $("state").textContent = "up / idle (last known)";
   $("ssid").textContent = "belkin2";
   $("bssid").textContent = "24:f3:e3:52:1a:06";
-  $("signal").textContent = "-51 dBm";
-  $("rate").textContent = "65.0 MBit/s MCS 7";
+  $("signal").textContent = "-55 dBm";
+  $("rate").textContent = "52.0 MBit/s MCS 5 / 39.0 MBit/s MCS 4";
   $("audit-btn").disabled = true;
+  renderToolSelectors([]);
+  const se = $("static-explain"); if (se) se.style.display = "block";
   renderD3Flow([]);
   renderThreeStream([]);
 }
@@ -282,7 +354,7 @@ async function runAudit() {
 }
 
 document.addEventListener("DOMContentLoaded", () => {
-  renderToolSelectors(ALL_TOOLS);
+  renderToolSelectors([]);
   loadStatus();
   $("audit-btn").addEventListener("click", runAudit);
   $("iface-select").addEventListener("change", (ev) => {

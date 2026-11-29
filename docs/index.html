@@ -60,6 +60,16 @@
     <h3>SQLite Telemetry &amp; Audit Log</h3>
     <pre id="history-out">—</pre>
   </section>
+  <section class="card" id="static-explain" style="display:none">
+    <h2>Why static mode?</h2>
+    <p>This page is served from <code>https://swipswaps.github.io</code>. Modern browsers block HTTPS → HTTP requests (mixed content), and <code>127.0.0.1</code> is only reachable from the same machine that runs the local API.</p>
+    <p>To get live telemetry, run the local stack:</p>
+    <pre>cd wifi-audit-dashboard
+docker compose up -d --build
+xdg-open http://127.0.0.1:8787</pre>
+    <p class="mut">Chrome 94+ may allow HTTPS → 127.0.0.1 under Private Network Access when the local API answers preflight with <code>Access-Control-Allow-Private-Network: true</code>. Firefox and Safari block it unconditionally. Run locally for full functionality.</p>
+    <p class="mut">Token for POST /api/audit comes from <code>.env</code> (default <code>change-me-before-use</code>).</p>
+  </section>
 </main>
 <script src="./assets/app.js"></script>
 </body>
