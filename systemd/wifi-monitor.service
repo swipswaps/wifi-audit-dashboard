@@ -1,0 +1,14 @@
+[Unit]
+Description=Self-Healing Multi-NIC Wireless Monitor (wifi_monitor_daemon.sh)
+After=NetworkManager.service
+Wants=NetworkManager.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/owner/Documents/cbd7ff1b95288806/repo
+ExecStart=/usr/bin/bash /home/owner/Documents/cbd7ff1b95288806/repo/wifi_monitor_daemon.sh --primary-if wlp0s20u2 --secondary-if wlp2s0b1 --zone home --db-path /var/lib/wifi_triage/triage_v21.sqlite3 --triage-script /home/owner/Documents/cbd7ff1b95288806/repo/wifi_triage_v21.sh --interval 10 --fail-threshold 2 --ping-target 192.168.4.1 --dns-host localhost
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

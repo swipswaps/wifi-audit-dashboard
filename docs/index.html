@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Wi-Fi Audit Dashboard</title>
+<link rel="stylesheet" href="./assets/style.css">
+</head>
+<body>
+<main>
+  <h1>Wi-Fi Audit Dashboard</h1>
+  <p class="mut">Static GitHub Pages + local Docker API. <span id="api-pill" class="pill">checking…</span></p>
+
+  <section class="card">
+    <h2>Where we are</h2>
+    <dl class="kv">
+      <dt>Mode</dt><dd id="mode">—</dd>
+      <dt>Interface</dt><dd id="iface">—</dd>
+      <dt>Operstate</dt><dd id="state">—</dd>
+      <dt>SSID</dt><dd id="ssid">—</dd>
+      <dt>BSSID</dt><dd id="bssid">—</dd>
+      <dt>Signal</dt><dd id="signal">—</dd>
+      <dt>Rx / Tx</dt><dd id="rate">—</dd>
+    </dl>
+  </section>
+
+  <section class="card" id="audit">
+    <h2>Run local audit (passive iw scan)</h2>
+    <p class="mut">Requires the local Docker API on <code>127.0.0.1:8787</code>. Token from <code>.env</code>.</p>
+    <div class="row">
+      <input id="token" placeholder="AUDIT_TOKEN" autocomplete="off" style="padding:.45rem;border-radius:6px;border:1px solid #334;background:#0d1524;color:inherit;flex:1">
+      <button id="audit-btn" disabled>Scan</button>
+    </div>
+    <pre id="audit-out">—</pre>
+  </section>
+
+  <section class="card">
+    <h2>How we got here (short)</h2>
+    <p>NetworkManager was cycling b43 on a leftover <code>mode: mesh</code> profile <code>144caec</code>; b43 cannot activate 802.11s, so it retried every ~45 s and randomised the MAC. Deleting the profile stopped the applet flicker. rtl8xxxu alone then measured <strong>0 % loss</strong> and <strong>0/18 soak drops</strong>. The earlier 5 % loss on b43 was co-channel airtime on 2.4 GHz ch11 (8 APs vs 5 on ch1/ch6), not a driver fault.</p>
+    <h2>How to use</h2>
+    <pre>docker compose up -d --build
+xdg-open http://127.0.0.1:8787
+./scripts/detect_and_audit.sh   # auto-switch on degradation</pre>
+  </section>
+</main>
+<script src="./assets/app.js"></script>
+</body>
+</html>
