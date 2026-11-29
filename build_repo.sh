@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # =============================================================================
-# build_repo.sh — standalone, idempotent one-shot builder & verifier:
-#   1. Builds repo & static GitHub Pages dashboard (docs/)
-#   2. Builds, starts, and tests local Docker Flask app (127.0.0.1:8787)
-#   3. Provisions GitHub Pages (workflow build_type) & monitors via gh api
-#   4. Launches xdg-open on working app once Docker backend is detected
-#   5. Gates assertions and logs/prints every issue verbatim
+# build_repo.sh — upgraded standalone, idempotent one-shot builder & verifier:
+#   1. Detects Docker & Compose and writes all repo/Pages/API/script files
+#   2. Cleans accidental embedded gitlink (mode 160000) if present under REPO_DIR
+#   3. Builds, starts, and tests local Docker Flask app (127.0.0.1:8787)
+#   4. Initializes/commits git, resolves/creates GitHub repo & pushes main
+#   5. Provisions GitHub Pages (workflow build_type) & monitors via gh api
+#   6. Launches xdg-open on working Docker app (and Pages URL) once ready
+#   7. Gates assertions and logs/prints every issue verbatim (skipping no steps)
 #
 # Rules: no `sed`, no `set -e`, no `2>/dev/null`, no `rm -rf`.
 # =============================================================================
@@ -23,7 +25,9 @@ LOG_DIR="$START_PWD/logs"
 RUN_LOG="$LOG_DIR/build_${TS}.log"
 ISSUE_LOG="$LOG_DIR/issues_${TS}.log"
 CLEAN_LEGACY_GH_PAGES="${CLEAN_LEGACY_GH_PAGES:-0}"
-PAGES_POLL_MAX="${PAGES_POLL_MAX:-36}"
+AUTO_CREATE_GH_REPO="${AUTO_CREATE_GH_REPO:-1}"
+GH_REPO_VISIBILITY="${GH_REPO_VISIBILITY:-public}"
+PAGES_POLL_MAX="${PAGES_POLL_MAX:-48}"
 PAGES_POLL_SEC="${PAGES_POLL_SEC:-5}"
 
 DOCKER=""
@@ -32,6 +36,7 @@ OWNER=""
 REPO_NAME=""
 PAGES_URL=""
 DOCKER_BACKEND_READY=0
+GH_READY=0
 
 mkdir -p "$BACKUP_DIR" "$LOG_DIR"
 : > "$RUN_LOG"
@@ -181,6 +186,40 @@ assert_http_json() {
   fi
 }
 
+assert_http_post_json() {
+  local code="$1"
+  local url="$2"
+  local token="$3"
+  local expect_pat="$4"
+  local label="$5"
+  local body_file hdr_file status_code rc body
+  body_file="$LOG_DIR/.http_pbody_${TS}_$$"
+  hdr_file="$LOG_DIR/.http_phdr_${TS}_$$"
+  status_code="$(curl -sS -X POST -H "X-Audit-Token: $token" -D "$hdr_file" -o "$body_file" -w '%{http_code}' "$url" 2>&1)"
+  rc=$?
+  body="$(cat "$body_file" 2>&1 || true)"
+  rm -f "$body_file" "$hdr_file"
+  if [ "$rc" -eq 0 ] && [ -n "$status_code" ] && [ "$status_code" -ge 200 ] && [ "$status_code" -lt 300 ]; then
+    if [ -n "$expect_pat" ] && ! printf '%s' "$body" | grep -qE "$expect_pat"; then
+      add_issue "ERROR" "$code" "$label HTTP $status_code but expected pattern '$expect_pat' not found | body: ${body:-<empty>}"
+      return 1
+    fi
+    ok_msg "ASSERT[$code] $label -> HTTP $status_code | body: $body"
+    return 0
+  else
+    add_issue "ERROR" "$code" "$label -> url=$url curl_rc=$rc http=${status_code:-none} body=${body:-<empty>}"
+    return 1
+  fi
+}
+
+parse_github_owner_repo() {
+  local url="$1"
+  if printf '%s' "$url" | grep -qE 'github\.com[:/]'; then
+    OWNER="$(printf '%s' "$url" | awk -F'github\\.com[:/]' '{print $2}' | awk -F'/' '{print $1}')"
+    REPO_NAME="$(printf '%s' "$url" | awk -F'github\\.com[:/]' '{print $2}' | awk -F'/' '{print $2}' | awk -F'\\.git' '{print $1}')"
+  fi
+}
+
 log_line "START build_repo.sh (REPO_DIR=$REPO_DIR RUN_LOG=$RUN_LOG ISSUE_LOG=$ISSUE_LOG)"
 
 # ---------------------------------------------------------------------------
@@ -219,7 +258,7 @@ RTL8188EU, rtl8xxxu driver), both associated to SSID "belkin2" on
 Triage showed:
   * NetworkManager was cycling b43 on a leftover profile "144caec"
     configured as 802-11-wireless.mode = mesh. b43 firmware cannot
-    activate 802.11s, so NM retried every ~45 s, randomising the MAC
+    activate 802.11s, so it retried every ~45 s, randomising the MAC
     each time. This was the applet flicker and the "random disconnect".
   * After deleting that profile, b43 stayed idle. rtl8xxxu alone
     measured 0 % loss over 60 pings (0.5 s interval) and 0 drops over
@@ -811,6 +850,7 @@ if [ -n "$COMPOSE" ]; then
       assert_http_json "HTTP_HEALTH" "http://127.0.0.1:8787/health" '"backend":"docker"' "Docker /health endpoint"
       assert_http_json "HTTP_STATUS" "http://127.0.0.1:8787/api/status" '"operstate"' "Docker /api/status endpoint"
       assert_http_json "HTTP_INDEX" "http://127.0.0.1:8787/" 'Wi-Fi Audit Dashboard' "Docker / dashboard HTML"
+      assert_http_post_json "HTTP_AUDIT_AUTH_CHECK" "http://127.0.0.1:8787/api/audit" "${AUDIT_TOKEN:-change-me-before-use}" '"aps"' "Docker /api/audit endpoint"
       assert_cmd "DOCKER_PS" "docker compose ps" bash -c "cd '$REPO_DIR' && $COMPOSE ps"
     else
       add_issue "ERROR" "DOCKER_HEALTH_TIMEOUT" "http://127.0.0.1:8787/health did not report status=ok within 60s"
@@ -821,12 +861,16 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 5. Git commit, legacy gh-pages check, push & gh-api Pages monitor
+# 5. Git commit, repo resolution/creation, push & gh-api Pages monitor
 # ---------------------------------------------------------------------------
 if cd "$REPO_DIR"; then
   if command -v git > /dev/null; then
     if [ ! -d .git ]; then
       assert_cmd "GIT_INIT" "git init -b main" git init -b main
+    fi
+
+    if git ls-files --stage wifi-audit-dashboard 2>&1 | awk '$1 == "160000" {exit 0} {exit 1}'; then
+      assert_cmd "UNSTAGE_EMBEDDED_GITLINK" "git rm --cached wifi-audit-dashboard" git rm --cached wifi-audit-dashboard
     fi
 
     if git show-ref --verify --quiet refs/heads/gh-pages; then
@@ -847,6 +891,43 @@ if cd "$REPO_DIR"; then
             commit -m "wifi-audit-dashboard: static Pages + Docker API + detection"
     fi
 
+    if command -v gh > /dev/null && gh auth status > /dev/null 2>&1; then
+      GH_READY=1
+      ok_msg "gh CLI authenticated"
+    else
+      add_issue "WARN" "GH_AUTH_UNAVAILABLE" "gh not installed or not authenticated"
+    fi
+
+    if [ -z "${GITHUB_REPO:-}" ] && [ "$GH_READY" -eq 1 ]; then
+      if git remote get-url origin > /dev/null 2>&1; then
+        cur_origin="$(git remote get-url origin 2>&1 || true)"
+        if printf '%s' "$cur_origin" | grep -qE 'github\.com[:/]'; then
+          GITHUB_REPO="$cur_origin"
+          ok_msg "resolved GITHUB_REPO from origin: $GITHUB_REPO"
+        fi
+      fi
+    fi
+
+    if [ -z "${GITHUB_REPO:-}" ] && [ "$GH_READY" -eq 1 ] && [ "$AUTO_CREATE_GH_REPO" = "1" ]; then
+      gh_login="$(gh api user --jq '.login' 2>&1 || true)"
+      target_name="${GH_REPO_NAME:-wifi-audit-dashboard}"
+      if [ -n "$gh_login" ]; then
+        if gh repo view "$gh_login/$target_name" > /dev/null 2>&1; then
+          GITHUB_REPO="https://github.com/$gh_login/$target_name.git"
+          ok_msg "found existing GitHub repo: $GITHUB_REPO"
+        else
+          create_out_file="$LOG_DIR/.gh_create_${TS}.out"
+          if gh repo create "$gh_login/$target_name" "--$GH_REPO_VISIBILITY" > "$create_out_file" 2>&1; then
+            GITHUB_REPO="https://github.com/$gh_login/$target_name.git"
+            ok_msg "created GitHub repo $gh_login/$target_name ($GH_REPO_VISIBILITY)"
+          else
+            add_issue "ERROR" "GH_REPO_CREATE_FAIL" "gh repo create failed: $(cat "$create_out_file" 2>&1 || true)"
+          fi
+          rm -f "$create_out_file"
+        fi
+      fi
+    fi
+
     if [ -n "${GITHUB_REPO:-}" ]; then
       if git remote get-url origin > /dev/null 2>&1; then
         assert_cmd "GIT_REMOTE_SET" "git remote set-url origin" git remote set-url origin "$GITHUB_REPO"
@@ -864,26 +945,32 @@ if cd "$REPO_DIR"; then
 
       assert_cmd "GIT_PUSH" "git push -u origin main" git push -u origin main
     else
-      add_issue "WARN" "GITHUB_REPO_UNSET" "GITHUB_REPO not set; skipped remote push"
+      add_issue "ERROR" "GITHUB_REPO_UNSET" "GITHUB_REPO not set and could not be resolved/created automatically"
     fi
 
     ORIGIN_URL="$(git remote get-url origin 2>&1 || true)"
-    if printf '%s' "$ORIGIN_URL" | grep -qE 'github\.com[:/]'; then
-      OWNER="$(printf '%s' "$ORIGIN_URL" | awk -F'github\\.com[:/]' '{print $2}' | awk -F'/' '{print $1}')"
-      REPO_NAME="$(printf '%s' "$ORIGIN_URL" | awk -F'github\\.com[:/]' '{print $2}' | awk -F'/' '{print $2}' | awk -F'\\.git' '{print $1}')"
-    fi
+    parse_github_owner_repo "$ORIGIN_URL"
 
-    if [ -n "$OWNER" ] && [ -n "$REPO_NAME" ] && command -v gh > /dev/null && gh auth status > /dev/null 2>&1; then
+    if [ -n "$OWNER" ] && [ -n "$REPO_NAME" ] && [ "$GH_READY" -eq 1 ]; then
       pages_get_file="$LOG_DIR/.gh_pages_get_${TS}.json"
       if gh api "repos/$OWNER/$REPO_NAME/pages" > "$pages_get_file" 2>&1; then
         log_line "GH_API GET repos/$OWNER/$REPO_NAME/pages: $(cat "$pages_get_file")"
       else
-        add_issue "WARN" "GH_PAGES_GET_FAIL" "GET repos/$OWNER/$REPO_NAME/pages returned: $(cat "$pages_get_file")"
+        log_line "GH_API GET repos/$OWNER/$REPO_NAME/pages initial response: $(cat "$pages_get_file")"
       fi
       rm -f "$pages_get_file"
 
-      assert_cmd "GH_PAGES_PUT_WORKFLOW" "provision Pages build_type=workflow" \
-        gh api --method PUT "repos/$OWNER/$REPO_NAME/pages" -f build_type=workflow
+      put_out_file="$LOG_DIR/.gh_pages_put_${TS}.json"
+      if gh api --method PUT "repos/$OWNER/$REPO_NAME/pages" -f build_type=workflow > "$put_out_file" 2>&1; then
+        ok_msg "ASSERT[GH_PAGES_PUT_WORKFLOW] provisioned Pages build_type=workflow ($(cat "$put_out_file"))"
+      else
+        if gh api --method POST "repos/$OWNER/$REPO_NAME/pages" -f build_type=workflow > "$put_out_file" 2>&1; then
+          ok_msg "ASSERT[GH_PAGES_POST_WORKFLOW] initialized Pages build_type=workflow ($(cat "$put_out_file"))"
+        else
+          add_issue "ERROR" "GH_PAGES_PROVISION_FAIL" "failed provisioning Pages build_type=workflow: $(cat "$put_out_file" 2>&1 || true)"
+        fi
+      fi
+      rm -f "$put_out_file"
 
       built=0
       last_status=""
@@ -913,7 +1000,7 @@ if cd "$REPO_DIR"; then
         add_issue "ERROR" "GH_PAGES_BUILD_TIMEOUT" "Pages did not reach status=built after ${PAGES_POLL_MAX} polls (last=${last_status})"
       fi
     else
-      add_issue "WARN" "GH_PAGES_API_SKIPPED" "gh api skipped (owner='${OWNER:-none}' repo='${REPO_NAME:-none}' gh_auth=$(gh auth status > /dev/null 2>&1 && echo ok || echo no))"
+      add_issue "ERROR" "GH_PAGES_API_SKIPPED" "gh api skipped (owner='${OWNER:-none}' repo='${REPO_NAME:-none}' gh_auth=$GH_READY)"
     fi
   else
     add_issue "ERROR" "GIT_NOT_FOUND" "git not available in PATH"

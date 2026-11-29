@@ -12,7 +12,7 @@ RTL8188EU, rtl8xxxu driver), both associated to SSID "belkin2" on
 Triage showed:
   * NetworkManager was cycling b43 on a leftover profile "144caec"
     configured as 802-11-wireless.mode = mesh. b43 firmware cannot
-    activate 802.11s, so NM retried every ~45 s, randomising the MAC
+    activate 802.11s, so it retried every ~45 s, randomising the MAC
     each time. This was the applet flicker and the "random disconnect".
   * After deleting that profile, b43 stayed idle. rtl8xxxu alone
     measured 0 % loss over 60 pings (0.5 s interval) and 0 drops over
